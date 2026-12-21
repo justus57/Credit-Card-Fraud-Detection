@@ -1,0 +1,48 @@
+# docker compose up --build
+#   1. train     - trains the model, applies the quality gate, writes it to the `models` volume
+#   2. api       - REST scoring API on http://localhost:8000 (docs at /docs)
+#   3. dashboard - Streamlit app on http://localhost:8501
+# Needs ./creditcard.csv (git lfs pull). Set FRAUD_API_KEY in your shell or a .env file to require a key.
+
+x-common: &common
+  build: .
+  image: fraud-detection:latest
+  environment:
+    FRAUD_API_KEY: ${FRAUD_API_KEY:-}
+    FRAUD_REVIEW_COST: ${FRAUD_REVIEW_COST:-5}
+
+services:
+  train:
+    <<: *common
+    command: ["python", "-m", "fraud.train", "--min-pr-auc", "0.7"]
+    healthcheck: { disable: true }
+    volumes:
+      - ./creditcard.csv:/app/data/creditcard.csv:ro
+      - models:/app/artifacts
+
+  api:
+    <<: *common
+    depends_on:
+      train: { condition: service_completed_successfully }
+    ports: ["8000:8000"]
+    volumes:
+      - models:/app/artifacts:ro
+    restart: unless-stopped
+
+  dashboard:
+    <<: *common
+    command: ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0",
+              "--server.headless=true", "--browser.gatherUsageStats=false"]
+    depends_on:
+      train: { condition: service_completed_successfully }
+    ports: ["8501:8501"]
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health')"]
+    volumes:
+      - ./creditcard.csv:/app/data/creditcard.csv:ro
+      - models:/app/artifacts:ro
+    restart: unless-stopped
+
+volumes:
+  models:

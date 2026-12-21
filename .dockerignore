@@ -1,0 +1,10 @@
+.git
+.github
+*.csv
+artifacts/
+outputs/
+tests/
+**/__pycache__
+.venv
+.pytest_cache
+.ruff_cache

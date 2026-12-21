@@ -17,32 +17,35 @@ import os
 import warnings
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
 from scipy.stats import loguniform, randint
-from sklearn.base import clone
 from sklearn.cluster import KMeans
-from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import (HistGradientBoostingClassifier, IsolationForest,
-                              RandomForestClassifier)
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import (accuracy_score, average_precision_score, classification_report,
-                             confusion_matrix, precision_recall_curve, precision_score,
-                             recall_score, roc_auc_score)
-from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold, train_test_split
-from sklearn.neighbors import KNeighborsClassifier
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import RobustScaler
-from sklearn.svm import SVC
+from sklearn.ensemble import (
+    HistGradientBoostingClassifier,
+    IsolationForest,
+)
+from sklearn.metrics import (
+    average_precision_score,
+    classification_report,
+    confusion_matrix,
+    precision_recall_curve,
+)
+from sklearn.model_selection import (
+    RandomizedSearchCV,
+    StratifiedKFold,
+)
+
+from fraud.data import V_COLS, scale_cols, split
+from fraud.modeling import best_threshold, cross_val, models, pipeline, resample, score
 
 warnings.filterwarnings("ignore")
 SEED = 42
 OUT = "outputs"
-REVIEW_COST = 5.0  # cost of a false alarm (manual review); a missed fraud costs its Amount
-V_COLS = [f"V{i}" for i in range(1, 29)]
 
 
 def save(fig, name):
@@ -51,22 +54,13 @@ def save(fig, name):
     plt.close(fig)
 
 
-def feature_cols(df):
-    """V1..V28 + Amount, plus Time when the dataset has it (the OpenML copy does not)."""
-    return (["Time"] if "Time" in df.columns else []) + V_COLS + ["Amount"]
-
-
-def scale_cols(features):
-    return [c for c in ("Time", "Amount") if c in features]
-
-
 # ---------------------------------------------------------------- EDA
 def eda(df):
     print("Shape:", df.shape, "| missing values:", int(df.isnull().sum().sum()))
     counts = df["Class"].value_counts()
     print(f"Non-fraud: {counts[0]}  Fraud: {counts[1]}  "
           f"({counts[1] / len(df) * 100:.3f}% fraud) -> highly imbalanced")
-    raw = scale_cols(df.columns)
+    raw = scale_cols(list(df.columns))
     print(df[raw].describe().T)
 
     fig, ax = plt.subplots(figsize=(5, 4))
@@ -101,96 +95,6 @@ def eda(df):
         print(f"{f}: IQR = {q3 - q1:.3f}")
     save(fig, "boxplots_top_features.png")
     return list(top)
-
-
-# ---------------------------------------------------------------- Prep
-def split(df, test_size=0.2, val_size=0.2):
-    """Stratified train / validation / test. Validation picks the threshold;
-    test is touched only for the final report. Scaling is fitted inside each
-    model pipeline on training data, so nothing leaks from val/test."""
-    X, y = df[feature_cols(df)], df["Class"]
-    X_tmp, X_te, y_tmp, y_te = train_test_split(X, y, test_size=test_size,
-                                                stratify=y, random_state=SEED)
-    X_tr, X_val, y_tr, y_val = train_test_split(X_tmp, y_tmp,
-                                                test_size=val_size / (1 - test_size),
-                                                stratify=y_tmp, random_state=SEED)
-    return X_tr, X_val, X_te, y_tr, y_val, y_te
-
-
-def resample(X, y, method):
-    """'none' (use class weights), 'under' or 'over'. Call on training data only."""
-    if method == "none":
-        return X, y
-    data = pd.concat([X, y], axis=1)
-    fraud, genuine = data[data.Class == 1], data[data.Class == 0]
-    if method == "under":
-        genuine = genuine.sample(len(fraud), random_state=SEED)
-    else:
-        fraud = fraud.sample(len(genuine), replace=True, random_state=SEED)
-    out = pd.concat([fraud, genuine]).sample(frac=1, random_state=SEED)
-    return out.drop("Class", axis=1), out["Class"]
-
-
-def pipeline(model, features):
-    """Scale Time/Amount with RobustScaler (V1..V28 are already PCA-scaled)."""
-    pre = ColumnTransformer([("robust", RobustScaler(), scale_cols(features))],
-                            remainder="passthrough")
-    return Pipeline([("scale", pre), ("model", model)])
-
-
-# ---------------------------------------------------------------- Models
-def models(sampling="none"):
-    w = "balanced" if sampling == "none" else None
-    m = {
-        "LogisticRegression": LogisticRegression(max_iter=2000, class_weight=w),
-        "RandomForest": RandomForestClassifier(
-            n_estimators=200, min_samples_leaf=2, n_jobs=-1, random_state=SEED,
-            class_weight="balanced_subsample" if w else None),
-        "GradientBoosting": HistGradientBoostingClassifier(
-            learning_rate=0.05, max_iter=300, class_weight=w, random_state=SEED),
-    }
-    if sampling == "under":  # SVC / KNN only practical on the small undersampled set
-        m["SVM"] = SVC(probability=True, random_state=SEED)
-        m["KNN"] = KNeighborsClassifier()
-    return m
-
-
-def cross_val(model, features, X, y, sampling, n_splits=5):
-    """Resample *inside* each fold so duplicated fraud rows never reach the validation fold."""
-    cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=SEED)
-    ap, rec = [], []
-    for tr, va in cv.split(X, y):
-        X_f, y_f = resample(X.iloc[tr], y.iloc[tr], sampling)
-        p = pipeline(clone(model), features).fit(X_f, y_f).predict_proba(X.iloc[va])[:, 1]
-        ap.append(average_precision_score(y.iloc[va], p))
-        rec.append(recall_score(y.iloc[va], p >= 0.5))
-    return np.mean(ap), np.mean(rec)
-
-
-def cost(y, pred, amount):
-    """Money lost: missed frauds cost their amount, false alarms cost a review."""
-    y, pred, amount = np.asarray(y), np.asarray(pred), np.asarray(amount)
-    return amount[(y == 1) & (pred == 0)].sum() + REVIEW_COST * ((y == 0) & (pred == 1)).sum()
-
-
-def best_threshold(y, proba, amount):
-    """Threshold that minimises cost on the validation set."""
-    grid = np.unique(np.round(proba, 4))
-    if len(grid) > 500:
-        grid = np.quantile(proba, np.linspace(0, 1, 500))
-    costs = [cost(y, proba >= t, amount) for t in grid]
-    return float(grid[int(np.argmin(costs))])
-
-
-def score(y, proba, threshold, amount):
-    pred = (proba >= threshold).astype(int)
-    return {"pr_auc": average_precision_score(y, proba),
-            "precision": precision_score(y, pred, zero_division=0),
-            "recall": recall_score(y, pred),
-            "roc_auc": roc_auc_score(y, proba),
-            "accuracy": accuracy_score(y, pred),
-            "threshold": threshold,
-            "cost": cost(y, pred, amount)}
 
 
 def evaluate(name, fitted, data, results, tag):

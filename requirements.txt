@@ -1,8 +1,15 @@
-pandas>=2.0
-numpy
-scipy
-scikit-learn>=1.3
-matplotlib
-seaborn
-streamlit
-plotly
+# Runtime dependencies (also used by Streamlit Community Cloud).
+# scikit-learn is pinned to a minor version: saved model artifacts must be loaded
+# with the same version they were trained with.
+numpy>=2.0,<3
+pandas>=2.2,<4
+scipy>=1.13,<2
+scikit-learn==1.9.*
+joblib>=1.4,<2
+matplotlib>=3.8,<4
+seaborn>=0.13,<1
+streamlit>=1.40,<2
+plotly>=5.20,<8
+fastapi>=0.110,<1
+uvicorn[standard]>=0.30,<1
+pydantic>=2.6,<3

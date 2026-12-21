@@ -10,11 +10,21 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 from sklearn.ensemble import IsolationForest
-from sklearn.metrics import (average_precision_score, confusion_matrix, precision_recall_curve,
-                             precision_score, recall_score)
+from sklearn.metrics import (
+    average_precision_score,
+    confusion_matrix,
+    precision_recall_curve,
+    precision_score,
+    recall_score,
+)
 
-from fraud_detection import (REVIEW_COST, SEED, V_COLS, best_threshold, feature_cols, models,
-                             pipeline, resample, score, split)
+from fraud.config import get_settings
+from fraud.data import V_COLS, feature_cols, fetch_openml, split, validate
+from fraud.modeling import best_threshold, models, pipeline, resample, score
+from fraud.registry import ArtifactError, load_bundle
+
+SETTINGS = get_settings()
+REVIEW_COST, SEED = SETTINGS.review_cost, SETTINGS.seed
 
 st.set_page_config(page_title="Fraud Detection", page_icon="💳", layout="wide")
 st.title("💳 Credit Card Fraud Detection")
@@ -23,24 +33,25 @@ st.title("💳 Credit Card Fraud Detection")
 # ------------------------------------------------------------ data
 @st.cache_data(show_spinner="Downloading dataset from OpenML (first run only)…")
 def load_openml():
-    """Same transactions as the Kaggle file, minus the Time column (OpenML id 1597)."""
-    from sklearn.datasets import fetch_openml
-    df = fetch_openml(data_id=1597, as_frame=True, parser="auto").frame
-    df["Class"] = df["Class"].astype(str).str.strip("'").astype(int)
-    return df
+    return fetch_openml()
 
 
 @st.cache_data(show_spinner="Loading data…")
 def load(src):
-    if isinstance(src, str) and not os.path.exists(src):
-        df = load_openml()
-    else:
-        df = pd.read_csv(src)
-    missing = set(V_COLS + ["Amount", "Class"]) - set(df.columns)
-    if missing:
-        raise ValueError(f"CSV is missing columns: {sorted(missing)}")
-    return df
+    df = load_openml() if isinstance(src, str) and not os.path.exists(src) else pd.read_csv(src)
+    return validate(df)
 
+
+@st.cache_resource
+def production_model():
+    """Saved model from `python -m fraud.train`, if one exists."""
+    try:
+        return load_bundle(SETTINGS.model_dir)
+    except ArtifactError:
+        return None
+
+
+PROD = production_model()
 
 SAMPLING = {"none": "Class weights (all data)", "under": "Undersampling",
             "over": "Oversampling"}
@@ -65,13 +76,23 @@ with st.sidebar:
 try:
     df = load(up if up is not None else path)
 except Exception as e:  # noqa: BLE001
-    st.info("Upload the Kaggle **creditcard.csv** dataset (or give its path) in the sidebar to begin.")
+    st.info("Upload the Kaggle **creditcard.csv** dataset (or give its path) in the sidebar "
+            "to begin.")
     st.caption(f"({e})")
     st.stop()
 
 FEATURES = feature_cols(df)
 if "Time" not in FEATURES:
     st.caption("ℹ️ This dataset has no `Time` column; models use V1–V28 and Amount.")
+with st.sidebar:
+    st.header("Production model")
+    if PROD is None:
+        st.caption("None saved. Run `python -m fraud.train` to create one.")
+    else:
+        m = PROD.metadata.get("metrics", {}).get("test", {})
+        st.caption(f"v{PROD.version} · {PROD.metadata.get('model')} · "
+                   f"test PR-AUC {m.get('pr_auc', float('nan')):.3f} · "
+                   f"threshold {PROD.threshold:.3f}")
 
 tab_eda, tab_train, tab_predict, tab_outlier = st.tabs(
     ["📊 Explore", "🧠 Train & compare", "🔍 Predict", "🚨 Outliers"])
@@ -166,18 +187,32 @@ with tab_train:
         st.info("Choose settings in the sidebar, then click **Train models**.")
 
 # ------------------------------------------------------------ predict
+@st.cache_data
+def test_split(df):
+    _, _, X_te, _, _, y_te = split(df, SEED)
+    return X_te, y_te
+
+
 with tab_predict:
-    if "fitted" not in st.session_state:
-        st.info("Train models first (🧠 tab).")
+    # name -> (score function returning fraud probabilities, threshold, features)
+    candidates = {}
+    if PROD is not None and set(PROD.features) <= set(df.columns):
+        candidates[f"Production v{PROD.version} ({PROD.metadata.get('model')})"] = (
+            PROD.predict_proba, PROD.threshold, PROD.features)
+    for name, m in st.session_state.get("fitted", {}).items():
+        candidates[f"{name} (this session)"] = (
+            lambda X, m=m: m.predict_proba(X[FEATURES])[:, 1],
+            st.session_state.used[name], FEATURES)
+    if not candidates:
+        st.info("No model yet: train one in the 🧠 tab, or run `python -m fraud.train` to "
+                "create a production model.")
     else:
-        fitted, used = st.session_state.fitted, st.session_state.used
-        model_name = st.selectbox("Model", list(fitted),
-                                  index=list(fitted).index(st.session_state.best))
-        model, t = fitted[model_name], used[model_name]
+        model_name = st.selectbox("Model", list(candidates))
+        predict_proba, t, feats = candidates[model_name]
         st.caption(f"Decision threshold: {t:.3f}")
 
         st.subheader("Single transaction (from the held-out test set)")
-        X_te, y_te = st.session_state.X_te, st.session_state.y_te
+        X_te, y_te = test_split(df)
         if st.button("🎲 Load a random test transaction") or "row_idx" not in st.session_state:
             pool = y_te[y_te == 1] if np.random.rand() < 0.5 else y_te[y_te == 0]
             st.session_state.row_idx = pool.sample(1).index[0]
@@ -185,15 +220,14 @@ with tab_predict:
         c1, c2 = st.columns(2)
         amount = c1.number_input("Amount", value=float(row.Amount), min_value=0.0)
         extra = {}
-        if "Time" in FEATURES:
+        if "Time" in feats:
             extra["Time"] = c2.number_input("Time (seconds since first transaction)",
                                             value=float(row.Time))
         with st.expander("PCA features V1–V28"):
             cols = st.columns(4)
             vals = {f: cols[i % 4].number_input(f, value=float(row[f]), format="%.4f")
                     for i, f in enumerate(V_COLS)}
-        tx = pd.DataFrame([{**extra, **vals, "Amount": amount}])[FEATURES]
-        p = model.predict_proba(tx)[0, 1]
+        p = float(predict_proba(pd.DataFrame([{**extra, **vals, "Amount": amount}]))[0])
         verdict = "🚨 FRAUD" if p >= t else "✅ Genuine"
         st.metric(f"Prediction ({model_name})", verdict, f"fraud probability {p:.1%}",
                   delta_color="inverse" if p >= t else "normal")
@@ -202,17 +236,22 @@ with tab_predict:
                    "(if you haven't edited it).")
 
         st.subheader("Batch scoring")
-        batch = st.file_uploader(f"CSV of transactions ({', '.join([FEATURES[0], '…', 'Amount'])})",
+        batch = st.file_uploader("CSV of transactions (V1–V28, Amount"
+                                 + (", Time" if "Time" in feats else "") + ")",
                                  type="csv", key="batch")
         if batch is not None:
             bdf = pd.read_csv(batch)
-            bdf["fraud_probability"] = model.predict_proba(bdf[FEATURES])[:, 1]
-            bdf["prediction"] = np.where(bdf.fraud_probability >= t, "fraud", "genuine")
-            st.write(f"{(bdf.prediction == 'fraud').sum():,} of {len(bdf):,} flagged as fraud")
-            st.dataframe(bdf.sort_values("fraud_probability", ascending=False),
-                         width="stretch")
-            st.download_button("Download results", bdf.to_csv(index=False),
-                               "scored_transactions.csv", "text/csv")
+            missing = set(feats) - set(bdf.columns)
+            if missing:
+                st.error(f"CSV is missing columns: {sorted(missing)}")
+            else:
+                bdf["fraud_probability"] = predict_proba(bdf)
+                bdf["prediction"] = np.where(bdf.fraud_probability >= t, "fraud", "genuine")
+                st.write(f"{(bdf.prediction == 'fraud').sum():,} of {len(bdf):,} flagged as fraud")
+                st.dataframe(bdf.sort_values("fraud_probability", ascending=False),
+                             width="stretch")
+                st.download_button("Download results", bdf.to_csv(index=False),
+                                   "scored_transactions.csv", "text/csv")
 
 # ------------------------------------------------------------ outliers
 with tab_outlier:
